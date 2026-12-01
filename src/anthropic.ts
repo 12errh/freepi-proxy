@@ -20,6 +20,7 @@ import {
 interface Usage {
   prompt_tokens?: number;
   completion_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number };
 }
 
 interface AnthropicRequest {
@@ -349,10 +350,22 @@ export function toAnthropicResponse(openai: Record<string, any>, displayModel: s
     content,
     stop_reason: mapStopReason(choice.finish_reason, toolCalls.length > 0),
     stop_sequence: null,
-    usage: {
-      input_tokens: usage.prompt_tokens ?? 0,
-      output_tokens: usage.completion_tokens ?? 0,
-    },
+    usage: buildAnthropicUsage(usage),
+  };
+}
+
+/** Free-pi caches the prompt prefix itself and reports hits as
+ * `prompt_tokens_details.cached_tokens`. Anthropic's shape bills cache reads
+ * separately and expects `input_tokens` to exclude them — clients show the
+ * read counter and price the request from it. */
+function buildAnthropicUsage(usage: Usage): Record<string, number> {
+  const promptTokens = usage.prompt_tokens ?? 0;
+  const cachedTokens = Math.max(0, Math.min(usage.prompt_tokens_details?.cached_tokens ?? 0, promptTokens));
+  return {
+    input_tokens: promptTokens - cachedTokens,
+    cache_read_input_tokens: cachedTokens,
+    cache_creation_input_tokens: 0,
+    output_tokens: usage.completion_tokens ?? 0,
   };
 }
 
@@ -449,10 +462,7 @@ export class AnthropicStreamTranslator {
     out += sse("message_delta", {
       type: "message_delta",
       delta: { stop_reason: mapStopReason(this.finishReason, hasToolUse), stop_sequence: null },
-      usage: {
-        input_tokens: this.used.prompt_tokens ?? 0,
-        output_tokens: this.used.completion_tokens ?? 0,
-      },
+      usage: buildAnthropicUsage(this.used),
     });
     out += sse("message_stop", { type: "message_stop" });
     return out;
@@ -476,6 +486,8 @@ export class AnthropicStreamTranslator {
     if (chunk.usage && typeof chunk.usage === "object") {
       if (typeof chunk.usage.prompt_tokens === "number") this.used.prompt_tokens = chunk.usage.prompt_tokens;
       if (typeof chunk.usage.completion_tokens === "number") this.used.completion_tokens = chunk.usage.completion_tokens;
+      const cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens;
+      if (typeof cachedTokens === "number") this.used.prompt_tokens_details = { cached_tokens: cachedTokens };
     }
 
     let out = "";
@@ -506,7 +518,7 @@ export class AnthropicStreamTranslator {
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: this.used.prompt_tokens ?? 0, output_tokens: 0 },
+        usage: buildAnthropicUsage(this.used),
       },
     });
   }

@@ -141,7 +141,45 @@ test("converts a non-streaming completion with tool calls", () => {
     { type: "text", text: "I'll read that." },
     { type: "tool_use", id: "call_1", name: "Read", input: { file_path: "package.json" } },
   ]);
-  assert.deepEqual(response.usage, { input_tokens: 120, output_tokens: 9 });
+  assert.deepEqual(response.usage, {
+    input_tokens: 120, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 9,
+  });
+});
+
+test("keeps the cache counters inside the prompt total", () => {
+  const response = toAnthropicResponse({
+    id: "abc123",
+    choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+    usage: { prompt_tokens: 100, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 150 } },
+  }, "deepseek-v4.1-flash");
+
+  assert.deepEqual(response.usage, {
+    input_tokens: 0, cache_read_input_tokens: 100, cache_creation_input_tokens: 0, output_tokens: 1,
+  });
+});
+
+test("UC-2: a prompt without cache hits reports no reads", () => {
+  const response = toAnthropicResponse({
+    id: "abc123",
+    choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+    usage: { prompt_tokens: 120, completion_tokens: 9 },
+  }, "deepseek-v4.1-flash");
+
+  assert.deepEqual(response.usage, {
+    input_tokens: 120, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 9,
+  });
+});
+
+test("UC-1: a cached prompt prefix is reported as cache_read_input_tokens", () => {
+  const response = toAnthropicResponse({
+    id: "abc123",
+    choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+    usage: { prompt_tokens: 4039, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 3840 } },
+  }, "deepseek-v4.1-flash");
+
+  assert.deepEqual(response.usage, {
+    input_tokens: 199, cache_read_input_tokens: 3840, cache_creation_input_tokens: 0, output_tokens: 5,
+  });
 });
 
 test("maps finish reasons", () => {
@@ -171,10 +209,26 @@ test("streams text and buffered tool calls as Anthropic SSE", () => {
   assert.match(output, /"type":"tool_use","id":"call_1","name":"Read","input":\{\}/);
   assert.match(output, /"partial_json":"\{\\"file_path\\":\\"package.json\\"\}"/);
   assert.match(output, /"stop_reason":"tool_use"/);
-  assert.match(output, /"input_tokens":100,"output_tokens":7/);
+  assert.match(output, /"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":7/);
   assert.match(output, /event: message_stop/);
   assert.equal((output.match(/event: content_block_stop/g) ?? []).length, 2);
   assert.deepEqual(translator.usage, { prompt_tokens: 100, completion_tokens: 7 });
+});
+
+test("UC-3: a stream reports cache reads in both message_start and message_delta", () => {
+  const translator = new AnthropicStreamTranslator("deepseek-v4.1-flash", 0);
+  let output = translator.push(
+    "data: {\"id\":\"x\",\"choices\":[],\"usage\":{\"prompt_tokens\":4039,\"completion_tokens\":5," +
+    "\"prompt_tokens_details\":{\"cached_tokens\":3840}}}\n\n",
+  );
+  output += translator.finish();
+
+  const messageStartData = /event: message_start\ndata: (.*)\n/.exec(output)?.[1];
+  const messageDeltaData = /event: message_delta\ndata: (.*)\n/.exec(output)?.[1];
+  for (const usage of [JSON.parse(messageStartData!).message.usage, JSON.parse(messageDeltaData!).usage]) {
+    assert.equal(usage.input_tokens, 199);
+    assert.equal(usage.cache_read_input_tokens, 3840);
+  }
 });
 
 test("estimates token counts for count_tokens", () => {
