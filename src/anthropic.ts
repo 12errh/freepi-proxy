@@ -634,72 +634,89 @@ export async function handleAnthropicMessages(req: Request, ctx: Ctx): Promise<R
   // Same per-request turn + ad cycle as the OpenAI endpoint; the session is
   // retired and the request replayed once if upstream says it is spent.
   let upstream: Response;
+  let releaseSlot: (() => void) | undefined;
   try {
-    upstream = (await completeWithSessionRetry(ctx, jwt, JSON.stringify(translated.body), req.signal)).upstream;
+    const completion = await completeWithSessionRetry(ctx, jwt, JSON.stringify(translated.body), req.signal);
+    upstream = completion.upstream;
+    releaseSlot = completion.releaseSlot;
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     await record(ctx, started, translated.model, source, 0, null, message);
     return anthropicError(502, "api_error", `Upstream connection failed: ${message}`);
   }
 
-  if (!upstream.ok) {
-    const text = await upstream.text().catch(() => "");
-    await record(ctx, started, translated.model, source, upstream.status, null, text.slice(0, 300));
-    return anthropicError(
-      upstream.status,
-      errorTypeForStatus(upstream.status),
-      upstreamErrorMessage(text, upstream.status),
-    );
-  }
-
-  if (!translated.stream) {
-    const text = await upstream.text();
-    let json: Record<string, any>;
-    try {
-      json = JSON.parse(text) as Record<string, any>;
-    } catch {
-      await record(ctx, started, translated.model, source, upstream.status, null, "invalid upstream JSON");
-      return anthropicError(502, "api_error", `Upstream returned invalid JSON: ${text.slice(0, 200)}`);
+  // Every exit below hands the slot back through this one finally; the stream
+  // branch moves the handle to the drain's own finally first.
+  try {
+    if (!upstream.ok) {
+      const text = await upstream.text().catch(() => "");
+      releaseSlot?.();
+      await record(ctx, started, translated.model, source, upstream.status, null, text.slice(0, 300));
+      return anthropicError(
+        upstream.status,
+        errorTypeForStatus(upstream.status),
+        upstreamErrorMessage(text, upstream.status),
+      );
     }
-    await record(ctx, started, translated.model, source, upstream.status, json.usage ?? null);
-    return Response.json(toAnthropicResponse(json, translated.displayModel));
-  }
 
-  if (!upstream.body) {
-    await record(ctx, started, translated.model, source, upstream.status, null, "empty upstream body");
-    return anthropicError(502, "api_error", "Upstream returned an empty response body.");
-  }
+    if (!translated.stream) {
+      const text = await upstream.text().catch(() => undefined);
+      if (text === undefined) {
+        await record(ctx, started, translated.model, source, upstream.status, null, "upstream body read failed");
+        return anthropicError(502, "api_error", "Upstream response body could not be read.");
+      }
+      let json: Record<string, any>;
+      try {
+        json = JSON.parse(text) as Record<string, any>;
+      } catch {
+        await record(ctx, started, translated.model, source, upstream.status, null, "invalid upstream JSON");
+        return anthropicError(502, "api_error", `Upstream returned invalid JSON: ${text.slice(0, 200)}`);
+      }
+      await record(ctx, started, translated.model, source, upstream.status, json.usage ?? null);
+      return Response.json(toAnthropicResponse(json, translated.displayModel));
+    }
 
-  const translator = new AnthropicStreamTranslator(translated.displayModel, translated.estimatedInputTokens);
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-  const convert = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      const out = translator.push(decoder.decode(chunk, { stream: true }));
-      if (out) controller.enqueue(encoder.encode(out));
-    },
-    flush(controller) {
-      const out = translator.push(decoder.decode()) + translator.finish();
-      if (out) controller.enqueue(encoder.encode(out));
-    },
-  });
+    if (!upstream.body) {
+      await record(ctx, started, translated.model, source, upstream.status, null, "empty upstream body");
+      return anthropicError(502, "api_error", "Upstream returned an empty response body.");
+    }
 
-  const [client, drain] = upstream.body.pipeThrough(convert).tee();
-  void drain
-    .pipeTo(new WritableStream({ write() { /* drain */ } }))
-    .catch(() => { /* stream aborted */ })
-    .finally(() => {
-      void record(ctx, started, translated.model, source, upstream.status, translator.usage);
+    const translator = new AnthropicStreamTranslator(translated.displayModel, translated.estimatedInputTokens);
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    const convert = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        const out = translator.push(decoder.decode(chunk, { stream: true }));
+        if (out) controller.enqueue(encoder.encode(out));
+      },
+      flush(controller) {
+        const out = translator.push(decoder.decode()) + translator.finish();
+        if (out) controller.enqueue(encoder.encode(out));
+      },
     });
 
-  return new Response(client, {
-    status: 200,
-    headers: {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
-      "x-accel-buffering": "no",
-    },
-  });
+    const [client, drain] = upstream.body.pipeThrough(convert).tee();
+    const releaseWhenDrained = releaseSlot;
+    releaseSlot = undefined;
+    void drain
+      .pipeTo(new WritableStream({ write() { /* drain */ } }))
+      .catch(() => { /* stream aborted */ })
+      .finally(() => {
+        releaseWhenDrained?.();
+        void record(ctx, started, translated.model, source, upstream.status, translator.usage);
+      });
+
+    return new Response(client, {
+      status: 200,
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        "x-accel-buffering": "no",
+      },
+    });
+  } finally {
+    releaseSlot?.();
+  }
 }
 
 export async function handleAnthropicCountTokens(req: Request): Promise<Response> {
