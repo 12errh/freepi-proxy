@@ -91,8 +91,11 @@ export async function handleCompletions(req: Request, ctx: Ctx): Promise<Respons
   // cycle, and replays the request on a fresh session if upstream reports that
   // the current session (not this request) is spent.
   let upstream: Response;
+  let releaseSlot: (() => void) | undefined;
   try {
-    upstream = (await completeWithSessionRetry(ctx, jwt, raw, req.signal)).upstream;
+    const completion = await completeWithSessionRetry(ctx, jwt, raw, req.signal);
+    upstream = completion.upstream;
+    releaseSlot = completion.releaseSlot;
   } catch (e) {
     await ctx.tracker.add({
       ts: started, kind: "chat", model, pt: 0, ct: 0, credits: null, ms: Date.now() - started,
@@ -104,82 +107,94 @@ export async function handleCompletions(req: Request, ctx: Ctx): Promise<Respons
     );
   }
 
-  if (!upstream.ok) {
-    const text = await upstream.text().catch(() => "");
-    await ctx.tracker.add({
-      ts: started, kind: "chat", model, pt: 0, ct: 0, credits: null, ms: Date.now() - started,
-      status: upstream.status, source, error: text.slice(0, 300),
-    });
-    // pass upstream error shape through (401 daily caps etc.)
-    return new Response(text || JSON.stringify({ error: { message: `upstream HTTP ${upstream.status}`, type: "freepi_proxy_error" } }), {
-      status: upstream.status,
-      headers: { "content-type": upstream.headers.get("content-type") || "application/json" },
-    });
-  }
-
-  // ---------- success: stream through, tee usage ----------
-  const ctype = upstream.headers.get("content-type") || "application/json";
-
-  if (!upstream.body) {
-    return new Response(upstream.body, { status: upstream.status, headers: { "content-type": ctype } });
-  }
-
-  const decoder = new TextDecoder();
-  let carry = ""; // tail bytes that may split a multi-byte char
-  let full = "";  // only populated for non-stream (small)
-  let usage: Usage | null = null;
-
-  const tee = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      const text = carry + decoder.decode(chunk, { stream: true });
-      if (isStream) {
-        usage = usageFromSse(text) ?? usage;
-        carry = tailAfterLastNewline(text);
-      } else {
-        full += text;
-        carry = "";
-      }
-      controller.enqueue(chunk);
-    },
-    flush() {
-      if (isStream) {
-        const rest = carry + decoder.decode();
-        usage = usageFromSse(rest) ?? usage;
-      } else {
-        full += decoder.decode();
-        usage = usageFromJson(full) ?? usage;
-      }
-    },
-  });
-
-  // Split the parsed stream: one branch to the client, one drained locally to
-  // capture usage — pipeTo on a single readable would consume it and the
-  // client would receive nothing.
-  const [clientStream, drainStream] = upstream.body.pipeThrough(tee).tee();
-
-  // record with an instant estimate; reconcile later when the server settles
-  void drainStream.pipeTo(new WritableStream({ write() {} })).catch(() => {}).finally(() => {
-    void (async () => {
-      const pt = usage?.prompt_tokens ?? 0;
-      const ct = usage?.completion_tokens ?? 0;
+  // The slot is held until the response body is drained; every exit from here
+  // releases it, the streaming branch hands it to the drain's own finally.
+  try {
+    if (!upstream.ok) {
+      const text = await upstream.text().catch(() => "");
+      releaseSlot?.();
       await ctx.tracker.add({
-        ts: started, kind: "chat", model,
-        pt, ct,
-        credits: estimateCredits(ctx, model, pt, ct),
-        ms: Date.now() - started, status: upstream.status, source,
+        ts: started, kind: "chat", model, pt: 0, ct: 0, credits: null, ms: Date.now() - started,
+        status: upstream.status, source, error: text.slice(0, 300),
       });
-      const settle = await settleSpend(ctx, CREDIT_DIFF_MIN_MS);
-      if (settle) ctx.tracker.reconcile(settle.credits, settle.sinceTs);
-    })();
-  });
+      // pass upstream error shape through (401 daily caps etc.)
+      return new Response(text || JSON.stringify({ error: { message: `upstream HTTP ${upstream.status}`, type: "freepi_proxy_error" } }), {
+        status: upstream.status,
+        headers: { "content-type": upstream.headers.get("content-type") || "application/json" },
+      });
+    }
 
-  return new Response(clientStream, {
-    status: upstream.status,
-    headers: {
-      "content-type": ctype,
-      "cache-control": "no-cache",
-    },
-  });
+    // ---------- success: stream through, tee usage ----------
+    const ctype = upstream.headers.get("content-type") || "application/json";
+
+    if (!upstream.body) {
+      return new Response(upstream.body, { status: upstream.status, headers: { "content-type": ctype } });
+    }
+
+    const decoder = new TextDecoder();
+    let carry = ""; // tail bytes that may split a multi-byte char
+    let full = "";  // only populated for non-stream (small)
+    let usage: Usage | null = null;
+
+    const tee = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        const text = carry + decoder.decode(chunk, { stream: true });
+        if (isStream) {
+          usage = usageFromSse(text) ?? usage;
+          carry = tailAfterLastNewline(text);
+        } else {
+          full += text;
+          carry = "";
+        }
+        controller.enqueue(chunk);
+      },
+      flush() {
+        if (isStream) {
+          const rest = carry + decoder.decode();
+          usage = usageFromSse(rest) ?? usage;
+        } else {
+          full += decoder.decode();
+          usage = usageFromJson(full) ?? usage;
+        }
+      },
+    });
+
+    // Split the parsed stream: one branch to the client, one drained locally to
+    // capture usage — pipeTo on a single readable would consume it and the
+    // client would receive nothing.
+    const [clientStream, drainStream] = upstream.body.pipeThrough(tee).tee();
+
+    // record with an instant estimate; reconcile later when the server settles.
+    // The slot goes back before the metering: a slow /me/stats poll must not
+    // keep the next request queued behind a body that is already drained.
+    const releaseWhenDrained = releaseSlot;
+    releaseSlot = undefined;
+    void drainStream.pipeTo(new WritableStream({ write() {} })).catch(() => {}).finally(() => {
+      releaseWhenDrained?.();
+      void (async () => {
+        const pt = usage?.prompt_tokens ?? 0;
+        const ct = usage?.completion_tokens ?? 0;
+        await ctx.tracker.add({
+          ts: started, kind: "chat", model,
+          pt, ct,
+          credits: estimateCredits(ctx, model, pt, ct),
+          ms: Date.now() - started, status: upstream.status, source,
+        });
+        const settle = await settleSpend(ctx, CREDIT_DIFF_MIN_MS);
+        if (settle) ctx.tracker.reconcile(settle.credits, settle.sinceTs);
+      })();
+    });
+
+    return new Response(clientStream, {
+      status: upstream.status,
+      headers: {
+        "content-type": ctype,
+        "cache-control": "no-cache",
+      },
+    });
+  } finally {
+    releaseSlot?.();
+  }
 }
 
 function tailAfterLastNewline(text: string): string {

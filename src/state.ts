@@ -1,6 +1,10 @@
 // Shared runtime state: token lifecycle, live stats, credit-diff attribution.
 
-import { CATALOG_REFRESH_MS, STATS_POLL_MS, CREDITS_PER_USD, SESSION_ID_PATH } from "./config.ts";
+import {
+  CATALOG_REFRESH_MS, STATS_POLL_MS, CREDITS_PER_USD, SESSION_ID_PATH,
+  getCompletionQueueTimeoutMs, CONCURRENT_RETRIES, CONCURRENT_RETRY_MS,
+  getSlotReleaseFallbackMs,
+} from "./config.ts";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { checkToken, loadJwt, saveJwt } from "./token.ts";
@@ -101,6 +105,140 @@ export interface SessionCompletion {
   sessionId: string;
   /** true when the first attempt was rejected and the request was replayed */
   retried: boolean;
+  /** hand the account slot back; idempotent, must be called on every exit path */
+  releaseSlot: () => void;
+}
+
+// ---------- account concurrency ----------
+//
+// free-pi meters one completion at a time per account and answers a second
+// request with `{"code":"concurrent"}` before it starts. The ad cycle
+// (GET /ads/next, POST /ads/impression) spends that same slot. Two clients —
+// a subagent beside the main turn, a second Claude Code session, an OpenAI
+// tool — therefore collide unless the proxy forwards them in line.
+//
+// The queue below is that account's slot: one turn in flight, the rest wait
+// FIFO. The slot is handed straight to the next waiter on release — waking by
+// array index would let a waiter that already gave up (abort/timeout) swallow
+// the hand-off, since a dead promise cannot refuse a wake-up.
+
+interface TurnSlot {
+  /** resolves when this slot is handed on; the waiter that gets it owns it */
+  whenFreed: Promise<void>;
+  signalFreed: () => void;
+  isFreed: boolean;
+}
+
+let currentSlot: TurnSlot | null = null;
+const waiters: Array<TurnSlot> = [];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function createTurnSlot(): TurnSlot {
+  let resolveWhenFreed!: () => void;
+  const slot: TurnSlot = {
+    whenFreed: new Promise<void>((resolve) => { resolveWhenFreed = resolve; }),
+    signalFreed: () => {
+      if (slot.isFreed) return;
+      slot.isFreed = true;
+      resolveWhenFreed();
+    },
+    isFreed: false,
+  };
+  return slot;
+}
+
+function removeWaiter(slot: TurnSlot): boolean {
+  const index = waiters.indexOf(slot);
+  if (index < 0) return false;
+  waiters.splice(index, 1);
+  return true;
+}
+
+interface Interruption {
+  promise: Promise<never>;
+  /** drop the timer and the abort listener once the wait is over */
+  cancel: () => void;
+}
+
+/** Reject with `messageOnTimeout` after `ms`, or with `messageOnAbort` once
+ * `signal` aborts (at once for an already-aborted signal). */
+function createInterruption(
+  signal: AbortSignal,
+  ms: number,
+  messageOnTimeout: string,
+  messageOnAbort: string,
+): Interruption {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectWith: (e: Error) => void = () => {};
+  const cleanup = () => {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", handleAbort);
+  };
+  const handleAbort = () => {
+    cleanup();
+    rejectWith(new Error(messageOnAbort));
+  };
+  const promise = new Promise<never>((_, reject) => {
+    rejectWith = reject;
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(messageOnTimeout));
+    }, ms);
+    if (signal.aborted) handleAbort();
+    else signal.addEventListener("abort", handleAbort, { once: true });
+  });
+  return { promise, cancel: cleanup };
+}
+
+/** Queue for the account slot and take it. Ownership only ever transfers in
+ * `releaseSlot` (which sets `currentSlot` to the next waiter *before* waking
+ * it): re-taking it here would let a fresh caller claim the slot in the same
+ * tick the hand-off woke someone, and the woken waiter would then overwrite
+ * that live holder — two completions in flight. */
+async function acquireSlot(signal: AbortSignal): Promise<TurnSlot> {
+  if (currentSlot) {
+    const waiterSlot = createTurnSlot();
+    waiters.push(waiterSlot);
+    const interruption = createInterruption(
+      signal, getCompletionQueueTimeoutMs(),
+      "timed out waiting for the account slot", "client aborted while queued",
+    );
+    try {
+      await Promise.race([waiterSlot.whenFreed, interruption.promise]);
+    } catch (e: unknown) {
+      // releaseSlot may already have handed this waiter the slot (it woke it
+      // and moved `currentSlot` to it) before the interruption rejected: that
+      // slot is ours now and would otherwise be stuck until the watchdog.
+      if (!removeWaiter(waiterSlot) && currentSlot === waiterSlot) releaseSlot(waiterSlot);
+      throw e;
+    } finally {
+      interruption.cancel();
+    }
+    return waiterSlot;
+  }
+  const slot = createTurnSlot();
+  currentSlot = slot;
+  return slot;
+}
+
+/** Drop every waiter without handing the slot on; tests only. */
+export function resetAccountSlot(): void {
+  currentSlot?.signalFreed();
+  currentSlot = null;
+  waiters.length = 0;
+}
+
+/** Free the slot and hand it to the longest-waiting live request. Must run
+ * exactly once per slot — `acquireSlot` returns an idempotent wrapper. */
+function releaseSlot(slot: TurnSlot): void {
+  if (currentSlot !== slot) return;
+  const nextSlot = waiters.shift() ?? null;
+  currentSlot = nextSlot;
+  slot.signalFreed();
+  nextSlot?.signalFreed();
 }
 
 /** Rebuild a failed response whose body we had to consume to classify it. */
@@ -109,6 +247,14 @@ function replayed(res: Response, body: string): Response {
   const ctype = res.headers.get("content-type");
   if (ctype) headers.set("content-type", ctype);
   return new Response(body, { status: res.status, statusText: res.statusText, headers });
+}
+
+/** Per-account `{"code":"concurrent"}` — the slot was taken between the queue
+ * check and the upstream call. Not a session problem, so the same request on
+ * the same session is retried after a short pause. */
+function isConcurrent(status: number, body: string): boolean {
+  if (status < 400) return false;
+  return /concurrent/i.test(body) && !/concurrent[\s_-]*session/i.test(body);
 }
 
 /** Send one completion as a CLI-style turn (ad cycle + turn id on the current
@@ -120,29 +266,66 @@ export async function completeWithSessionRetry(
   body: string,
   signal: AbortSignal,
 ): Promise<SessionCompletion> {
-  const send = async (sessionId: string): Promise<Response> => {
-    const turnId = crypto.randomUUID();
-    // The ad cycle must run for this turn id on this session, or upstream
-    // pauses the completion with ads_required.
-    ctx.upstream.runAdCycle(jwt, sessionId, turnId, ctx.getGravityContext?.());
-    return ctx.upstream.completions(jwt, body, signal, {
-      sessionId,
-      turnId,
-      gravityContext: ctx.getGravityContext?.(),
-    });
-  };
+  // Take the account slot before bumping the turn id or running the ad cycle:
+  // both are metered against the same per-account concurrency as the
+  // completion, so a queued request must not touch them ahead of its turn.
+  const slot = await acquireSlot(signal);
+  try {
+    const send = async (sessionId: string): Promise<Response> => {
+      const turnId = crypto.randomUUID();
+      // The ad cycle must run for this turn id on this session, or upstream
+      // pauses the completion with ads_required.
+      ctx.upstream.runAdCycle(jwt, sessionId, turnId, ctx.getGravityContext?.());
+      return ctx.upstream.completions(jwt, body, signal, {
+        sessionId,
+        turnId,
+        gravityContext: ctx.getGravityContext?.(),
+      });
+    };
 
-  const first = await send(ctx.state.sessionId);
-  if (first.ok) return { upstream: first, sessionId: ctx.state.sessionId, retried: false };
+    // The slot frees a beat after the previous stream ends, so a `concurrent`
+    // here is a race, not a session problem: replay the same body.
+    let first = await send(ctx.state.sessionId);
+    let text = "";
+    for (let attempt = 0; !first.ok && attempt < CONCURRENT_RETRIES; attempt++) {
+      text = await first.text().catch(() => "");
+      if (!isConcurrent(first.status, text)) break;
+      await sleep(CONCURRENT_RETRY_MS * (attempt + 1));
+      first = await send(ctx.state.sessionId);
+      text = "";
+    }
 
-  const text = await first.text().catch(() => "");
-  if (!isSessionTooLong(first.status, text)) {
-    return { upstream: replayed(first, text), sessionId: ctx.state.sessionId, retried: false };
+    const release = createSlotRelease(slot);
+    if (first.ok) return { upstream: first, sessionId: ctx.state.sessionId, retried: false, releaseSlot: release };
+
+    if (!text) text = await first.text().catch(() => "");
+    if (!isSessionTooLong(first.status, text)) {
+      return { upstream: replayed(first, text), sessionId: ctx.state.sessionId, retried: false, releaseSlot: release };
+    }
+
+    const sessionId = await rotateSession(ctx.state, `upstream ${first.status}: ${text.slice(0, 120)}`);
+    const second = await send(sessionId);
+    return { upstream: second, sessionId, retried: true, releaseSlot: release };
+  } catch (e) {
+    releaseSlot(slot);
+    throw e;
   }
+}
 
-  const sessionId = await rotateSession(ctx.state, `upstream ${first.status}: ${text.slice(0, 120)}`);
-  const second = await send(sessionId);
-  return { upstream: second, sessionId, retried: true };
+/** Hand the slot on when the caller is done with the response. The watchdog
+ * only covers a caller that never reports at all (a route that discards the
+ * body); it must stay above the longest real stream. */
+function createSlotRelease(slot: TurnSlot): () => void {
+  let isReleased = false;
+  const release = () => {
+    if (isReleased) return;
+    isReleased = true;
+    clearTimeout(timer);
+    releaseSlot(slot);
+  };
+  const timer = setTimeout(release, getSlotReleaseFallbackMs());
+  timer.unref();
+  return release;
 }
 
 export async function bootState(): Promise<AppState> {

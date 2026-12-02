@@ -36,6 +36,32 @@ export const STATS_POLL_MS = 60_000;
 /** Min gap between credit-diff polls triggered by completions. */
 export const CREDIT_DIFF_MIN_MS = 3_000;
 
+/** free-pi serves one completion at a time per account: a second concurrent
+ * request is rejected with `code:"concurrent"` before it starts. Requests are
+ * therefore serialized locally (FIFO), never sent in parallel. */
+export const COMPLETION_QUEUE_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** Queue budget, read per call so tests can shorten it without a restart. */
+export function getCompletionQueueTimeoutMs(): number {
+  const timeoutOverrideMs = Number(process.env.FREEPI_QUEUE_TIMEOUT_MS);
+  return timeoutOverrideMs > 0 ? timeoutOverrideMs : COMPLETION_QUEUE_TIMEOUT_MS;
+}
+
+/** Watchdog for a caller that never reports finishing the body at all. Must stay
+ * well above a real stream: the slot has to outlive the longest response. */
+export const SLOT_RELEASE_FALLBACK_MS = 10 * 60 * 1000;
+
+/** Extra attempts when upstream still reports `concurrent` (the slot frees a
+ * beat after the stream ends). Same request, same session — safe to replay. */
+export const CONCURRENT_RETRIES = 2;
+export const CONCURRENT_RETRY_MS = 600;
+
+/** Same per-call override as the queue budget, so tests can shorten it. */
+export function getSlotReleaseFallbackMs(): number {
+  const fallbackOverrideMs = Number(process.env.FREEPI_SLOT_RELEASE_FALLBACK_MS);
+  return fallbackOverrideMs > 0 ? fallbackOverrideMs : SLOT_RELEASE_FALLBACK_MS;
+}
+
 /** Days of request history kept in requests.jsonl. */
 export const HISTORY_DAYS = 14;
 
