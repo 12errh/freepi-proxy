@@ -34,6 +34,8 @@ interface AnthropicRequest {
   top_p?: number;
   stop_sequences?: string[];
   stream?: boolean;
+  /** client-requested thinking level; Claude Code sends it as a plain string */
+  effort?: unknown;
   [key: string]: unknown;
 }
 
@@ -248,6 +250,9 @@ export function translateAnthropicRequest(catalog: Catalog | null, input: Anthro
   }
   if (stream) body.stream_options = { include_usage: true };
 
+  const reasoningEffort = mapEffortToReasoningEffort(input.effort);
+  if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+
   return {
     body,
     model,
@@ -255,6 +260,26 @@ export function translateAnthropicRequest(catalog: Catalog | null, input: Anthro
     stream,
     estimatedInputTokens: estimateRequestTokens(body),
   };
+}
+
+/** The official free-pi CLI declares its models without a `thinkingLevelMap`, so
+ * `clampThinkingLevel` there falls back upward: everything above `high` becomes
+ * `high`. Mirror that so both clients reach the same upstream level. */
+const EFFORT_TO_REASONING_EFFORT: Readonly<Record<string, string>> = {
+  minimal: "minimal",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "high",
+  max: "high",
+};
+
+function mapEffortToReasoningEffort(effort: unknown): string | undefined {
+  if (typeof effort !== "string") return undefined;
+  // Own-key check: a bare lookup would resolve `__proto__`/`constructor` off
+  // Object.prototype and send a non-string upstream.
+  if (!Object.hasOwn(EFFORT_TO_REASONING_EFFORT, effort)) return undefined;
+  return EFFORT_TO_REASONING_EFFORT[effort];
 }
 
 // ---------- token estimation ----------
