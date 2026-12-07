@@ -182,6 +182,35 @@ test("UC-1: a cached prompt prefix is reported as cache_read_input_tokens", () =
   });
 });
 
+test("UC-1/2/3: effort maps to reasoning_effort, xhigh and max collapse to high", () => {
+  const effortToBodyEffort = (effort: unknown) =>
+    translateAnthropicRequest(catalog, {
+      model: "glm-5.3-flash", max_tokens: 10, messages: [{ role: "user", content: "hi" }], effort,
+    }).body.reasoning_effort;
+
+  assert.equal(effortToBodyEffort("minimal"), "minimal");
+  assert.equal(effortToBodyEffort("low"), "low");
+  assert.equal(effortToBodyEffort("medium"), "medium");
+  assert.equal(effortToBodyEffort("high"), "high");
+  assert.equal(effortToBodyEffort("xhigh"), "high");
+  assert.equal(effortToBodyEffort("max"), "high");
+});
+
+test("UC-4/5: an absent or unknown effort leaves the field out", () => {
+  const bodyOf = (effort: unknown) =>
+    translateAnthropicRequest(catalog, {
+      model: "glm-5.3-flash", max_tokens: 10, messages: [{ role: "user", content: "hi" }], effort,
+    }).body;
+
+  assert.equal("reasoning_effort" in bodyOf(undefined), false);
+  assert.equal("reasoning_effort" in bodyOf("bogus"), false);
+  assert.equal("reasoning_effort" in bodyOf("auto"), false);
+  assert.equal("reasoning_effort" in bodyOf(42), false);
+  // Inherited Object.prototype keys must not leak into the whitelist.
+  assert.equal("reasoning_effort" in bodyOf("__proto__"), false);
+  assert.equal("reasoning_effort" in bodyOf("constructor"), false);
+});
+
 test("maps finish reasons", () => {
   assert.equal(mapStopReason("stop", false), "end_turn");
   assert.equal(mapStopReason("length", false), "max_tokens");
